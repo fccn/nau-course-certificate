@@ -14,8 +14,12 @@ The actual translation of those options into Playwright kwargs is done in
 :mod:`nau.course.certificate.render_options`.
 """
 import logging
+import time
 from typing import Optional
 from urllib.parse import urljoin
+
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from nau.course.certificate.browser_manager import get_browser, run_in_browser_thread
 from nau.course.certificate.request_policy import BlockedNavigationError, RequestPolicy
@@ -35,6 +39,18 @@ _NAVIGATION_TIMEOUT_MS = 60000
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
 
+# A request that fails to connect (a DNS timeout, a connection reset, ...) is tried again, since an
+# asset that can't be loaded is left out of the certificate, and the result is cached. Only
+# idempotent requests are repeated, and only for errors that a new attempt can fix: not for a
+# timeout, nor for a permanent DNS failure, nor when the page or the context is already closed.
+_FETCH_ATTEMPTS = 3
+_FETCH_RETRY_DELAY_SECONDS = 0.5
+_RETRIED_METHODS = ("GET", "HEAD")
+_TRANSIENT_CONNECTION_ERRORS = (
+    "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "EAI_AGAIN", "ETIMEDOUT", "EPIPE",
+    "EHOSTUNREACH", "ENETUNREACH", "socket hang up",
+)
+
 # Viewport used for the initial navigation when rendering an image. It's
 # deliberately narrower/shorter than any real certificate template so the
 # page's true "natural" (unconstrained) content size can be measured from the
@@ -53,6 +69,25 @@ def _extract_custom_headers(options: dict) -> dict:
     return dict(options.get("custom-header", []))
 
 
+def _is_transient_connection_error(error: PlaywrightError) -> bool:
+    message = str(error)
+    return not isinstance(error, PlaywrightTimeoutError) and any(
+        transient in message for transient in _TRANSIENT_CONNECTION_ERRORS
+    )
+
+
+def _fetch_with_retries(route, url: str):
+    attempts = _FETCH_ATTEMPTS if route.request.method in _RETRIED_METHODS else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return route.fetch(url=url, max_redirects=0, timeout=_NAVIGATION_TIMEOUT_MS)
+        except PlaywrightError as error:
+            if attempt == attempts or not _is_transient_connection_error(error):
+                raise
+            logger.warning("Fetching %s failed (%s), trying again", url, str(error).partition("\n")[0][:120])
+            time.sleep(_FETCH_RETRY_DELAY_SECONDS * attempt)
+
+
 def _fetch_following_allowed_redirects(route, policy: RequestPolicy):
     """
     Fetch the routed request, following its redirects here instead of letting
@@ -64,7 +99,7 @@ def _fetch_following_allowed_redirects(route, policy: RequestPolicy):
     """
     url = route.request.url
     for _ in range(_MAX_REDIRECTS + 1):
-        response = route.fetch(url=url, max_redirects=0, timeout=_NAVIGATION_TIMEOUT_MS)
+        response = _fetch_with_retries(route, url)
         location = response.headers.get("location")
         if response.status not in _REDIRECT_STATUS_CODES or not location:
             return response
