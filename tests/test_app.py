@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import app as app_module
+from nau.course.certificate.request_policy import BlockedNavigationError
 
 
 @pytest.fixture
@@ -78,6 +79,26 @@ class TestAttachmentRoute:
         args = mock_class.call_args[0]
         assert args[1] == "courses/abc/certificate"
         assert args[2] == b"lang=pt"
+
+
+class TestRejectedRequests:
+    @pytest.mark.parametrize("route", ["inline", "attachment", "image"])
+    def test_returns_404_for_a_path_that_isnt_a_certificate(self, client, route):
+        with patch.object(app_module, "read_config", return_value={"LMS_SERVER_URL": "http://lms.example.test"}):
+            response = client.get("/{}/heartbeat".format(route))
+
+        assert response.status_code == 404
+
+    def test_returns_502_when_the_page_is_redirected_to_a_blocked_url(self, client):
+        mock_instance = _mock_pdf_converter()
+        mock_instance.convert.side_effect = BlockedNavigationError("http://cms:8000/")
+
+        with patch.object(app_module, "read_config", return_value={}), patch.object(
+            app_module, "CourseCertificateToPDF", return_value=mock_instance
+        ):
+            response = client.get("/inline/certificates/" + "0" * 32)
+
+        assert response.status_code == 502
 
 
 class TestImageRoute:

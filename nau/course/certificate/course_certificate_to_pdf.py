@@ -14,9 +14,44 @@ from requests.auth import HTTPBasicAuth
 from nau.course.certificate.digital_sign_pdf import digital_sign_pdf
 import os
 
-from urllib.parse import parse_qs
+from nau.course.certificate.request_policy import (
+    BlockedNavigationError,
+    RequestPolicy,
+    host_of,
+    is_valid_language,
+    validate_certificate_path,
+)
+
+from urllib.parse import parse_qs, urlencode, urljoin
 
 logger = logging.getLogger(__name__)
+
+_MAX_REDIRECTS = 5
+_REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
+_REQUEST_TIMEOUT_SECONDS = 60
+
+
+def get_lms_server_url(config: dict) -> str:
+    '''
+    Get the Open edX LMS URL from the configuration or the environment.
+    '''
+    lms_server_url = config.get('LMS_SERVER_URL', config.get('OPENEDX_LMS_URL', os.getenv('OPENEDX_LMS_URL')))
+    if not lms_server_url:
+        raise Exception("Bad configuration, configure `LMS_SERVER_URL` or `OPENEDX_LMS_URL` on the config.yml or alternatively `OPENEDX_LMS_URL` environment variable.")
+    return lms_server_url
+
+
+def build_request_policy(config: dict) -> RequestPolicy:
+    '''
+    The hosts that the browser may load while rendering a certificate: the LMS, the S3 endpoint
+    (and the buckets served as its sub-domains, like the static assets) and the hosts listed in
+    the `RENDERER_ALLOWED_HOSTS` configuration, like `uploads.static.prod.nau.fccn.pt`.
+    '''
+    allowed_hosts = list(config.get('RENDERER_ALLOWED_HOSTS') or [])
+    s3_host = host_of(config.get('BUCKET_ENDPOINT_URL'))
+    if s3_host:
+        allowed_hosts += [s3_host, '*.' + s3_host]
+    return RequestPolicy(get_lms_server_url(config), allowed_hosts)
 
 
 class CourseCertificateToBase(ABC):
@@ -28,6 +63,7 @@ class CourseCertificateToBase(ABC):
     _config = None
     _path : str = None
     _url = None
+    _policy = None
     _certificate_id = None
     _certificate_metas = None
 
@@ -38,28 +74,29 @@ class CourseCertificateToBase(ABC):
         # https://docs.python.org/3/library/logging.config.html#logging-config-dictschema
         logging.config.dictConfig(self._config.get('LOGGING', Configuration('default-config.yml').config().get('LOGGING')))
 
-        self._path = path
+        # Only issued certificates are rendered, never any other LMS (or other host) path.
+        self._path = validate_certificate_path(path).rstrip('/')
+        self._policy = build_request_policy(self._config)
+
         # parse query string to a dict where its value is a list.
         query_string_dict : dict = parse_qs(query_string.decode('ascii'))
         # Get query parameter 'language' that will be binded to the HTTP header 'Accept-Language' 
         # for the request that generates the PDF
         language_query_values = query_string_dict.get("language", None)
-        self._language = language_query_values[0] if language_query_values else None
+        language = language_query_values[0] if language_query_values else None
+        self._language = language if language and is_valid_language(language) else None
 
         # https://lms.dev.nau.fccn.pt
-        lms_server_url = self._config.get('LMS_SERVER_URL', self._config.get('OPENEDX_LMS_URL', os.getenv('OPENEDX_LMS_URL')))
-        if not lms_server_url:
-            raise Exception("Bad configuration, configure `LMS_SERVER_URL` or `OPENEDX_LMS_URL` on the config.yml or alternatively `OPENEDX_LMS_URL` environment variable.")
+        lms_server_url = get_lms_server_url(self._config)
         self._url = lms_server_url + '/' + path
-        if query_string and len(query_string) > 0:
-            self._url += "?" + query_string.decode('ascii')
+        # `language` is the only query parameter that the certificate page needs.
+        if self._language:
+            self._url += "?" + urlencode({"language": self._language})
 
-        certificates_prefix = 'certificates/'
-        if (path.startswith(certificates_prefix)):
-            self._certificate_id = path[len(certificates_prefix):len(path)]
+        self._certificate_id = path[len('certificates/'):].rstrip('/')
 
         self._certificate_metas = self.load_certificate_http_metas(self._url, self.http_header_name(
-        ), self.http_header_value(), self.lms_servers_auth_user(), self.lms_servers_auth_pass())
+        ), self.http_header_value(), self.lms_servers_auth_user(), self.lms_servers_auth_pass(), self._policy)
 
     def convert(self):
         '''
@@ -206,16 +243,31 @@ class CourseCertificateToBase(ABC):
             Body=binary, Bucket=bucket_name, Key=certificate_s3_key)
 
     @staticmethod
-    def load_certificate_http_metas(url, http_header_name, http_header_value, lms_servers_auth_user, lms_servers_auth_pass):
+    def load_certificate_http_metas(url, http_header_name, http_header_value, lms_servers_auth_user, lms_servers_auth_pass, policy=None):
         '''
         Extracts a dictionary with all HTTP meta headers.
+
+        Redirects are followed one by one, and only to URLs that the `policy` allows (if given).
         '''
         logger.info("url {}".format(url))
         request_headers = {http_header_name: http_header_value}
         auth = None
         if lms_servers_auth_user is not None and lms_servers_auth_pass is not None:
             auth = HTTPBasicAuth(lms_servers_auth_user, lms_servers_auth_pass)
-        response = requests.get(url, headers=request_headers, auth=auth)
+        response = None
+        for _ in range(_MAX_REDIRECTS + 1):
+            response = requests.get(url, headers=request_headers, auth=auth, allow_redirects=False, timeout=_REQUEST_TIMEOUT_SECONDS)
+            location = response.headers.get('Location') if response.status_code in _REDIRECT_STATUS_CODES else None
+            if not location:
+                break
+            next_url = urljoin(url, location)
+            if policy is not None and not policy.is_allowed(next_url):
+                raise BlockedNavigationError("The certificate page redirected to a blocked URL: {}".format(next_url))
+            if host_of(next_url) != host_of(url):
+                auth = None
+            url = next_url
+        else:
+            raise BlockedNavigationError("Too many redirects")
         soup = BeautifulSoup(response.text, features="html.parser")
 
         return soup.find_all('meta')
@@ -272,7 +324,7 @@ class CourseCertificateToPDF(CourseCertificateToBase):
     def generate_new_certificate_to_dest_format(self):
         options = self.generate_options(self.http_header_meta_prefix())
 
-        pdf = render_pdf(self._url, options)
+        pdf = render_pdf(self._url, options, self._policy)
 
         limit_pages = self._get_certificate_http_meta(
             self.http_header_meta_limit_number_pages())
@@ -307,4 +359,4 @@ class CourseCertificateToImage(CourseCertificateToBase):
 
     def generate_new_certificate_to_dest_format(self):
         options = self.generate_options(self.http_header_meta_image_prefix())
-        return render_image(self._url, options)
+        return render_image(self._url, options, self._policy)

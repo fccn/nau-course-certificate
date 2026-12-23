@@ -8,6 +8,9 @@ services:
     volumes:
       - ./config.yml:/app/config.yml
       - ./digital_signature_dev:/app/digital_signature_dev
+    # Chromium's sandbox needs user namespaces, which Docker's default seccomp profile blocks
+    security_opt:
+      - seccomp=unconfined
     ports:
       - "5000:5000"
     environment:

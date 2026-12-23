@@ -51,6 +51,20 @@ class TestGetBrowser:
         assert result is mock_browser
         mock_sync_playwright.assert_called_once()
 
+    @pytest.mark.parametrize("value, expected", [(None, True), ("true", True), ("false", False), ("0", False)])
+    def test_launches_with_the_chromium_sandbox_unless_explicitly_disabled(self, monkeypatch, value, expected):
+        if value is None:
+            monkeypatch.delenv("CHROMIUM_SANDBOX", raising=False)
+        else:
+            monkeypatch.setenv("CHROMIUM_SANDBOX", value)
+        mock_browser = MagicMock(is_connected=MagicMock(return_value=True))
+        mock_playwright = _mock_sync_playwright(mock_browser)
+        with patch.object(browser_manager, "sync_playwright", return_value=mock_playwright):
+            browser_manager.get_browser()
+
+        launch = mock_playwright.start.return_value.chromium.launch
+        launch.assert_called_once_with(chromium_sandbox=expected)
+
     def test_reuses_the_same_browser_while_connected(self):
         mock_browser = MagicMock(is_connected=MagicMock(return_value=True))
         with patch.object(

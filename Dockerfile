@@ -49,7 +49,9 @@ COPY requirements.txt .
 RUN python -m pip install -r requirements.txt
 
 # Install the Chromium browser and its OS-level dependencies used by
-# Playwright to render certificates to PDF/PNG.
+# Playwright to render certificates to PDF/PNG. The browser is installed in a
+# path readable by the non-root user that runs the application.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN python -m playwright install --with-deps chromium
 
 # Cleanup apt cache
@@ -63,6 +65,11 @@ ENV UWSGI_WORKERS=2
 COPY app.py uwsgi.ini default-config.yml ./
 COPY static static
 COPY nau nau
+
+# Run as a non-root user, with a numeric UID so Kubernetes can verify it
+# (`runAsNonRoot`). It lets Chromium use its sandbox, see `CHROMIUM_SANDBOX`.
+RUN useradd --system --uid 10001 --user-group --create-home --shell /usr/sbin/nologin app
+USER 10001:10001
 
 # Expose the port
 EXPOSE 5000

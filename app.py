@@ -2,8 +2,17 @@ from flask import Flask, request, send_from_directory
 from flask import make_response
 from nau.course.certificate.course_certificate_to_pdf import CourseCertificateToPDF, CourseCertificateToImage
 from nau.course.certificate.configuration import Configuration
+from nau.course.certificate.request_policy import BlockedNavigationError, InvalidCertificatePath
 
 app = Flask(__name__, static_folder='static')
+
+@app.errorhandler(InvalidCertificatePath)
+def invalid_certificate_path(error):
+    return make_response('Not found', 404)
+
+@app.errorhandler(BlockedNavigationError)
+def blocked_navigation(error):
+    return make_response('The certificate could not be rendered', 502)
 
 def read_config():
     configuration = Configuration('config.yml')

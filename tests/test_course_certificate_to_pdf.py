@@ -21,7 +21,13 @@ from nau.course.certificate.course_certificate_to_pdf import (
     CourseCertificateToImage,
     CourseCertificateToPDF,
 )
+from nau.course.certificate.request_policy import (
+    BlockedNavigationError,
+    InvalidCertificatePath,
+    RequestPolicy,
+)
 
+_UUID = "0123456789abcdef" * 2
 _BASE_CONFIG = {"LMS_SERVER_URL": "http://lms.example.test"}
 
 _BUCKET_CONFIG = {
@@ -50,14 +56,14 @@ def _mock_requests_get(metas: dict = None):
 
 
 def _make_certificate_to_pdf(
-    config: dict = None, metas: dict = None, path: str = "certificates/abc123", query_string: bytes = b""
+    config: dict = None, metas: dict = None, path: str = "certificates/0123456789abcdef0123456789abcdef", query_string: bytes = b""
 ) -> CourseCertificateToPDF:
     with _mock_requests_get(metas):
         return CourseCertificateToPDF(config if config is not None else dict(_BASE_CONFIG), path, query_string)
 
 
 def _make_certificate_to_image(
-    config: dict = None, metas: dict = None, path: str = "certificates/abc123", query_string: bytes = b""
+    config: dict = None, metas: dict = None, path: str = "certificates/0123456789abcdef0123456789abcdef", query_string: bytes = b""
 ) -> CourseCertificateToImage:
     with _mock_requests_get(metas):
         return CourseCertificateToImage(config if config is not None else dict(_BASE_CONFIG), path, query_string)
@@ -68,21 +74,74 @@ class TestLmsServerUrlConfiguration:
         monkeypatch.delenv("OPENEDX_LMS_URL", raising=False)
 
         with _mock_requests_get(), pytest.raises(Exception, match="Bad configuration"):
-            CourseCertificateToPDF({}, "certificates/abc123", b"")
+            CourseCertificateToPDF({}, "certificates/0123456789abcdef0123456789abcdef", b"")
 
     def test_openedx_lms_url_config_key_is_accepted_as_a_fallback(self):
         config = {"OPENEDX_LMS_URL": "http://lms.example.test"}
 
         cert = _make_certificate_to_pdf(config=config)
 
-        assert cert._url == "http://lms.example.test/certificates/abc123"
+        assert cert._url == "http://lms.example.test/certificates/0123456789abcdef0123456789abcdef"
 
     def test_openedx_lms_url_environment_variable_is_accepted_as_a_last_resort(self, monkeypatch):
         monkeypatch.setenv("OPENEDX_LMS_URL", "http://lms.example.test")
 
         cert = _make_certificate_to_pdf(config={})
 
-        assert cert._url == "http://lms.example.test/certificates/abc123"
+        assert cert._url == "http://lms.example.test/certificates/0123456789abcdef0123456789abcdef"
+
+
+class TestRequestIsolation:
+    @pytest.mark.parametrize("path", ["heartbeat", "admin/login/", "certificates/abc123", "@cms:8000/x"])
+    def test_only_the_paths_of_issued_certificates_are_accepted(self, path):
+        with pytest.raises(InvalidCertificatePath):
+            _make_certificate_to_pdf(path=path)
+
+    def test_only_the_language_query_parameter_is_sent_to_the_lms(self):
+        cert = _make_certificate_to_pdf(query_string=b"foo=bar&language=pt-pt&url=http://cms:8000/")
+
+        assert cert._url == "http://lms.example.test/certificates/" + _UUID + "?language=pt-pt"
+
+    def test_an_invalid_language_is_ignored(self):
+        cert = _make_certificate_to_pdf(query_string=b"language=pt%0D%0AX-Evil:1")
+
+        assert cert._url == "http://lms.example.test/certificates/" + _UUID
+        assert cert._language is None
+
+    def test_the_policy_allows_the_lms_and_the_s3_endpoint_hosts_only(self):
+        cert = _make_certificate_to_pdf(
+            config={**_BASE_CONFIG, "BUCKET_ENDPOINT_URL": "https://rgw.example.test", "RENDERER_ALLOWED_HOSTS": ["uploads.example.test"]}
+        )
+
+        assert cert._policy.is_allowed("http://lms.example.test/static/a.css")
+        assert cert._policy.is_allowed("https://bucket.rgw.example.test/a.css")
+        assert cert._policy.is_allowed("https://uploads.example.test/logo.png")
+        assert not cert._policy.is_allowed("http://cms:8000/heartbeat")
+
+    def test_a_redirect_to_a_blocked_url_is_not_followed(self):
+        redirect = MagicMock(status_code=302, headers={"Location": "http://cms:8000/heartbeat"})
+        policy = RequestPolicy("http://lms.example.test")
+
+        with patch("nau.course.certificate.course_certificate_to_pdf.requests.get", return_value=redirect) as mock_get:
+            with pytest.raises(BlockedNavigationError):
+                CourseCertificateToPDF.load_certificate_http_metas(
+                    "http://lms.example.test/certificates/" + _UUID, "X", "True", None, None, policy
+                )
+
+        assert mock_get.call_count == 1
+
+    def test_a_redirect_inside_the_lms_is_followed(self):
+        redirect = MagicMock(status_code=302, headers={"Location": "/certificates/other"})
+        final = MagicMock(status_code=200, headers={}, text='<meta name="a" content="b">')
+        policy = RequestPolicy("http://lms.example.test")
+
+        with patch("nau.course.certificate.course_certificate_to_pdf.requests.get", side_effect=[redirect, final]) as mock_get:
+            metas = CourseCertificateToPDF.load_certificate_http_metas(
+                "http://lms.example.test/certificates/" + _UUID, "X", "True", None, None, policy
+            )
+
+        assert mock_get.call_args.args[0] == "http://lms.example.test/certificates/other"
+        assert metas[0].attrs["name"] == "a"
 
 
 class TestGenerateOptions:
@@ -202,7 +261,7 @@ class TestConvertS3Caching:
             cert.convert()
 
         s3_key = mock_get.call_args[0][-1]
-        assert s3_key == "certificates/abc123/v2_with_spaces.pdf"
+        assert s3_key == "certificates/0123456789abcdef0123456789abcdef/v2_with_spaces.pdf"
 
     def test_uses_the_no_version_key_when_no_version_meta_is_present(self):
         cert = _make_certificate_to_pdf(config=dict(_BUCKET_CONFIG))
@@ -213,7 +272,7 @@ class TestConvertS3Caching:
             cert.convert()
 
         s3_key = mock_get.call_args[0][-1]
-        assert s3_key == "certificates/abc123/no-version.pdf"
+        assert s3_key == "certificates/0123456789abcdef0123456789abcdef/no-version.pdf"
 
 
 class TestGetCertificateOnS3Bucket:
@@ -225,7 +284,7 @@ class TestGetCertificateOnS3Bucket:
 
         with patch("nau.course.certificate.course_certificate_to_pdf.boto3.client", return_value=mock_s3_client):
             result = CourseCertificateToPDF.get_certificate_on_s3_bucket(
-                "bucket", "http://s3.example.test", "key", "secret", "certificates/abc123/no-version.pdf"
+                "bucket", "http://s3.example.test", "key", "secret", "certificates/0123456789abcdef0123456789abcdef/no-version.pdf"
             )
 
         assert result is None
@@ -238,7 +297,7 @@ class TestGetCertificateOnS3Bucket:
 
         with patch("nau.course.certificate.course_certificate_to_pdf.boto3.client", return_value=mock_s3_client):
             result = CourseCertificateToPDF.get_certificate_on_s3_bucket(
-                "bucket", "http://s3.example.test", "key", "secret", "certificates/abc123/no-version.pdf"
+                "bucket", "http://s3.example.test", "key", "secret", "certificates/0123456789abcdef0123456789abcdef/no-version.pdf"
             )
 
         assert result == b"the-certificate-bytes"
@@ -251,7 +310,7 @@ class TestLoadCertificateHttpMetas:
             "nau.course.certificate.course_certificate_to_pdf.requests.get", return_value=mock_response
         ) as mock_get:
             CourseCertificateToPDF.load_certificate_http_metas(
-                "http://lms.example.test/certificates/abc123",
+                "http://lms.example.test/certificates/0123456789abcdef0123456789abcdef",
                 "X-NAU-Certificate-force-html",
                 "True",
                 None,
@@ -259,9 +318,11 @@ class TestLoadCertificateHttpMetas:
             )
 
         mock_get.assert_called_once_with(
-            "http://lms.example.test/certificates/abc123",
+            "http://lms.example.test/certificates/0123456789abcdef0123456789abcdef",
             headers={"X-NAU-Certificate-force-html": "True"},
             auth=None,
+            allow_redirects=False,
+            timeout=60,
         )
 
     def test_no_auth_when_only_one_of_user_or_pass_is_configured(self):
@@ -270,7 +331,7 @@ class TestLoadCertificateHttpMetas:
             "nau.course.certificate.course_certificate_to_pdf.requests.get", return_value=mock_response
         ) as mock_get:
             CourseCertificateToPDF.load_certificate_http_metas(
-                "http://lms.example.test/certificates/abc123", "X", "True", "user-only", None
+                "http://lms.example.test/certificates/0123456789abcdef0123456789abcdef", "X", "True", "user-only", None
             )
 
         assert mock_get.call_args.kwargs["auth"] is None
@@ -281,7 +342,7 @@ class TestLoadCertificateHttpMetas:
             "nau.course.certificate.course_certificate_to_pdf.requests.get", return_value=mock_response
         ) as mock_get:
             CourseCertificateToPDF.load_certificate_http_metas(
-                "http://lms.example.test/certificates/abc123", "X", "True", "the-user", "the-pass"
+                "http://lms.example.test/certificates/0123456789abcdef0123456789abcdef", "X", "True", "the-user", "the-pass"
             )
 
         auth = mock_get.call_args.kwargs["auth"]

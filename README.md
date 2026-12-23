@@ -44,6 +44,17 @@ Using docker:
 docker-compose build && docker-compose up
 ```
 
+## Isolation of the renderer
+
+The certificate page is served by the LMS and includes content written by course teams, and Chromium runs its JavaScript, so the app limits what it can reach:
+
+- Only `certificates/<32 hex chars>` paths are rendered (otherwise `404`), and only the `language` query parameter is forwarded to the LMS.
+- Chromium may only load the LMS, the S3 endpoint (`BUCKET_ENDPOINT_URL`) and its sub-domains (like the buckets with the static assets) and the hosts listed in `RENDERER_ALLOWED_HOSTS` in `config.yml`, e.g. `uploads.static.prod.nau.fccn.pt` for the logos of the organizations. Other hosts, IP addresses (private ones included), other ports and schemes are blocked, on every hop of a redirect. Blocked sub-resources are left out of the certificate, and a page that is redirected to a blocked URL is answered with `502`.
+- The container runs as the non-root user `app` (UID 10001) and Chromium runs with its sandbox. The sandbox needs user namespaces: run the container without the default seccomp profile (Docker's, or `RuntimeDefault` in Kubernetes), or with a profile that allows them, or set `CHROMIUM_SANDBOX=false`, which should only be done where the sandbox can't start.
+- Requests that are blocked are logged as `Blocked request to <url>`. A legitimate host that shows up there has to be added to `RENDERER_ALLOWED_HOSTS` (and to the egress addresses of the deployment). The PDFs and images already cached in S3 were rendered without it: delete them or change the `template_version`.
+
+This doesn't replace a network policy for the pod: see https://github.com/fccn/nau-technical/issues/1176.
+
 ## Tests
 
 Install test dependencies (this also installs `requirements.txt`) and run the test suite with pytest:
@@ -52,6 +63,8 @@ Install test dependencies (this also installs `requirements.txt`) and run the te
 python -m pip install -r requirements-test.txt --upgrade
 python -m pytest tests/ -v
 ```
+
+The tests launch Chromium with its sandbox, which needs user namespaces. On Ubuntu 24.04 and later they are restricted for programs without an AppArmor profile that allows them, so from a plain shell the tests fail with `No usable sandbox!`. Run them with `CHROMIUM_SANDBOX=false`, or allow user namespaces as the CI does: `echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns`.
 
 ## Local development
 

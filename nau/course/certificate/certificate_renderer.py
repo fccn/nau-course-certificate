@@ -14,8 +14,11 @@ The actual translation of those options into Playwright kwargs is done in
 :mod:`nau.course.certificate.render_options`.
 """
 import logging
+from typing import Optional
+from urllib.parse import urljoin
 
 from nau.course.certificate.browser_manager import get_browser, run_in_browser_thread
+from nau.course.certificate.request_policy import BlockedNavigationError, RequestPolicy
 from nau.course.certificate.render_options import (
     build_pdf_options,
     build_screenshot_options,
@@ -28,6 +31,9 @@ logger = logging.getLogger(__name__)
 # How long to wait for the page (and its sub-resources) to finish loading
 # before rendering, in milliseconds.
 _NAVIGATION_TIMEOUT_MS = 60000
+
+_MAX_REDIRECTS = 5
+_REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
 
 # Viewport used for the initial navigation when rendering an image. It's
 # deliberately narrower/shorter than any real certificate template so the
@@ -45,6 +51,71 @@ def _extract_custom_headers(options: dict) -> dict:
     for ``BrowserContext.set_extra_http_headers()``.
     """
     return dict(options.get("custom-header", []))
+
+
+def _fetch_following_allowed_redirects(route, policy: RequestPolicy):
+    """
+    Fetch the routed request, following its redirects here instead of letting
+    Chromium do it: the redirects of a request that was continued or fulfilled
+    aren't routed again, so the policy would never see where they lead.
+
+    Raises:
+        BlockedNavigationError: if a hop of the redirect chain isn't allowed.
+    """
+    url = route.request.url
+    for _ in range(_MAX_REDIRECTS + 1):
+        response = route.fetch(url=url, max_redirects=0, timeout=_NAVIGATION_TIMEOUT_MS)
+        location = response.headers.get("location")
+        if response.status not in _REDIRECT_STATUS_CODES or not location:
+            return response
+        url = urljoin(url, location)
+        if not policy.is_allowed(url):
+            raise BlockedNavigationError(url)
+    raise BlockedNavigationError("Too many redirects")
+
+
+def _apply_request_policy(context, policy: RequestPolicy) -> list:
+    """
+    Abort every request of ``context`` that ``policy`` doesn't allow, including
+    each hop of a redirect, and never open a real WebSocket connection.
+
+    Returns a list that collects the URLs of the blocked main-frame navigations,
+    so the caller can tell a page that was redirected away from one that only
+    lost a sub-resource.
+
+    The page sees the final response of a redirect chain under the URL it
+    asked for, which is fine for the LMS certificate page and its assets.
+
+    Playwright runs the most recently registered route first, so a route that
+    has to answer a request to a host that the policy blocks (like one served
+    in-process) must be registered after this function is called.
+    """
+    blocked_navigations = []
+
+    def handle(route):
+        request = route.request
+        blocked_url = None
+        if policy.is_allowed(request.url):
+            try:
+                route.fulfill(response=_fetch_following_allowed_redirects(route, policy))
+                return
+            except BlockedNavigationError as error:
+                blocked_url = str(error)
+            except Exception:
+                logger.warning("Failed to fetch %s", request.url, exc_info=True)
+                route.abort("failed")
+                return
+        logger.warning("Blocked request to %s", blocked_url or request.url)
+        if request.is_navigation_request() and request.frame.parent_frame is None:
+            blocked_navigations.append(blocked_url or request.url)
+        route.abort("blockedbyclient")
+
+    context.route("**/*", handle)
+    # A handler that never calls `connect_to_server()` answers the WebSocket
+    # itself, so nothing leaves the browser. Closing it from the handler
+    # would hang the page load.
+    context.route_web_socket("**/*", lambda web_socket: None)
+    return blocked_navigations
 
 
 def _measure_natural_size(page) -> tuple:
@@ -89,7 +160,7 @@ def _measure_natural_size(page) -> tuple:
     return float(size["width"]), float(size["height"])
 
 
-def _render(url: str, headers: dict, render_fn, viewport=None, device_scale_factor=None):
+def _render(url: str, headers: dict, render_fn, viewport=None, device_scale_factor=None, policy: Optional[RequestPolicy] = None):
     """
     Open a new isolated browser context/page navigated to ``url`` with the
     given extra HTTP ``headers``, call ``render_fn(page)`` to produce the
@@ -105,21 +176,28 @@ def _render(url: str, headers: dict, render_fn, viewport=None, device_scale_fact
     Runs on the single dedicated browser thread (see
     ``browser_manager.run_in_browser_thread``), since Playwright's sync API
     objects can only be used from the OS thread that created them.
+
+    When ``policy`` is given, the page can only load what it allows, see
+    :mod:`nau.course.certificate.request_policy`. A page whose own navigation
+    is blocked (e.g. redirected to an internal host) raises
+    :class:`BlockedNavigationError`.
     """
     return run_in_browser_thread(
-        _render_on_browser_thread, url, headers, render_fn, viewport, device_scale_factor
+        _render_on_browser_thread, url, headers, render_fn, viewport, device_scale_factor, policy
     )
 
 
-def _render_on_browser_thread(url, headers, render_fn, viewport, device_scale_factor):
+def _render_on_browser_thread(url, headers, render_fn, viewport, device_scale_factor, policy=None):
     browser = get_browser()
-    context_kwargs = {"extra_http_headers": headers}
+    # Service workers would answer requests without going through the policy.
+    context_kwargs = {"extra_http_headers": headers, "service_workers": "block"}
     if viewport is not None:
         context_kwargs["viewport"] = viewport
     if device_scale_factor is not None:
         context_kwargs["device_scale_factor"] = device_scale_factor
     context = browser.new_context(**context_kwargs)
     try:
+        blocked_navigations = _apply_request_policy(context, policy) if policy else []
         page = context.new_page()
         # "load" (rather than "networkidle") is intentional: the real
         # certificate template's page-load, background/logo images, fonts
@@ -133,14 +211,25 @@ def _render_on_browser_thread(url, headers, render_fn, viewport, device_scale_fa
         # and would be unnecessarily fragile against any future long-lived
         # connection (e.g. analytics beacons, websockets) on the page,
         # risking hitting `_NAVIGATION_TIMEOUT_MS` for no reason.
-        page.goto(url, wait_until="load", timeout=_NAVIGATION_TIMEOUT_MS)
+        try:
+            page.goto(url, wait_until="load", timeout=_NAVIGATION_TIMEOUT_MS)
+        except Exception:
+            if blocked_navigations:
+                raise BlockedNavigationError(
+                    "The page navigated to a blocked URL: {}".format(blocked_navigations[0])
+                )
+            raise
+        if blocked_navigations:
+            raise BlockedNavigationError(
+                "The page navigated to a blocked URL: {}".format(blocked_navigations[0])
+            )
         page.emulate_media(media="print")
         return render_fn(page)
     finally:
         context.close()
 
 
-def render_pdf(url: str, options: dict) -> bytes:
+def render_pdf(url: str, options: dict, policy: Optional[RequestPolicy] = None) -> bytes:
     """
     Render the given URL to a PDF byte array.
 
@@ -148,6 +237,8 @@ def render_pdf(url: str, options: dict) -> bytes:
         url (str): The certificate page URL to render.
         options (dict): Merged ``custom-header`` + ``pdfkit-*`` options, as
             produced by ``CourseCertificateToBase.generate_options()``.
+        policy (RequestPolicy): Which URLs the page may load, unrestricted
+            when ``None``. Always pass one for pages that aren't trusted.
 
     Returns:
         bytes: The rendered PDF file content.
@@ -156,10 +247,10 @@ def render_pdf(url: str, options: dict) -> bytes:
     headers = _extract_custom_headers(options)
     pdf_options = build_pdf_options(options)
 
-    return _render(url, headers, lambda page: page.pdf(**pdf_options))
+    return _render(url, headers, lambda page: page.pdf(**pdf_options), policy=policy)
 
 
-def render_image(url: str, options: dict) -> bytes:
+def render_image(url: str, options: dict, policy: Optional[RequestPolicy] = None) -> bytes:
     """
     Render the given URL to an image byte array (PNG or JPEG).
 
@@ -167,6 +258,7 @@ def render_image(url: str, options: dict) -> bytes:
         url (str): The certificate page URL to render.
         options (dict): Merged ``custom-header`` + ``imgkit-*`` options, as
             produced by ``CourseCertificateToBase.generate_options()``.
+        policy (RequestPolicy): Same as in :func:`render_pdf`.
 
     Returns:
         bytes: The rendered image file content.
@@ -199,4 +291,5 @@ def render_image(url: str, options: dict) -> bytes:
         _do_render,
         viewport=_PROBE_VIEWPORT,
         device_scale_factor=zoom_factor if zoom_factor and zoom_factor != 1.0 else None,
+        policy=policy,
     )

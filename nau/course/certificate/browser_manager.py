@@ -31,6 +31,7 @@ lazily-created, single-worker background thread that owns the Playwright
 connection for the lifetime of the process.
 """
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -61,6 +62,18 @@ _lock = threading.Lock()
 # dedicated pool of browsers/threads instead of a single one.
 _executor: Optional[ThreadPoolExecutor] = None
 _executor_lock = threading.Lock()
+
+
+def _chromium_sandbox_enabled() -> bool:
+    """
+    The Chromium sandbox is on, unless ``CHROMIUM_SANDBOX`` is explicitly set to
+    ``false``/``0`` (Playwright turns it off by default, as it needs a non-root
+    user and user namespaces).
+    """
+    enabled = os.environ.get("CHROMIUM_SANDBOX", "true").strip().lower() not in ("false", "0", "no")
+    if not enabled:
+        logger.warning("The Chromium sandbox is disabled by CHROMIUM_SANDBOX")
+    return enabled
 
 
 def _get_executor() -> ThreadPoolExecutor:
@@ -111,7 +124,7 @@ def get_browser() -> Browser:
 
         logger.info("Launching Chromium browser for this worker process")
         _playwright = sync_playwright().start()
-        _browser = _playwright.chromium.launch()
+        _browser = _playwright.chromium.launch(chromium_sandbox=_chromium_sandbox_enabled())
         return _browser
 
 

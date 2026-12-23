@@ -14,7 +14,8 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned: uWSGI 2.0.27 doesn't build with the GCC of ubuntu-latest (26.04)
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -26,12 +27,15 @@ jobs:
         run: python -m pip install -r requirements-test.txt
       - name: Install Playwright Chromium browser
         run: python -m playwright install --with-deps chromium
+      # Chromium's sandbox needs user namespaces, which Ubuntu restricts by default
+      - name: Allow user namespaces for the Chromium sandbox
+        run: echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
       - name: Run tests
         run: python -m pytest tests/ -v
 
   docker:
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
